@@ -20,7 +20,6 @@ struct SelectSourcesOptions {
     types: Option<u32>,
     #[allow(dead_code)]
     multiple: Option<bool>,
-    #[allow(dead_code)]
     cursor_mode: Option<u32>,
     #[allow(dead_code)]
     persist_mode: Option<u32>,
@@ -42,12 +41,25 @@ struct StartResults {
 
 const SOURCE_TYPE_MONITOR: u32 = 1;
 const SOURCE_TYPE_WINDOW: u32 = 2;
+const CURSOR_MODE_HIDDEN: u32 = 1;
 const CURSOR_MODE_EMBEDDED: u32 = 2;
+const CURSOR_MODE_METADATA: u32 = 4;
+
+/// Translates a portal cursor mode (bit flags 1/2/4) to Mutter's `cursor-mode` (0/1/2).
+/// The cursor is embedded when the caller expressed no preference.
+fn mutter_cursor_mode(portal_mode: Option<u32>) -> u32 {
+    match portal_mode {
+        Some(CURSOR_MODE_HIDDEN) => 0,
+        Some(CURSOR_MODE_METADATA) => 2,
+        _ => 1,
+    }
+}
 
 struct SessionState {
     #[allow(dead_code)]
     app_id: String,
     target: Option<Target>,
+    cursor_mode: Option<u32>,
     cast: Option<Cast>,
 }
 
@@ -96,6 +108,7 @@ impl ScreenCastPortal {
             SessionState {
                 app_id,
                 target: None,
+                cursor_mode: None,
                 cast: None,
             },
         );
@@ -111,7 +124,7 @@ impl ScreenCastPortal {
         options: SelectSourcesOptions,
     ) -> fdo::Result<(u32, HashMap<String, OwnedValue>)> {
         let requested_types = options.types.unwrap_or(SOURCE_TYPE_MONITOR);
-        info!(%session_handle, %app_id, requested_types, "SelectSources");
+        info!(%session_handle, %app_id, requested_types, cursor_mode = ?options.cursor_mode, "SelectSources");
 
         let target = chooser::choose().await.map_err(|err| {
             error!("chooser failed: {err:#}");
@@ -128,6 +141,7 @@ impl ScreenCastPortal {
             .get_mut(&session_handle)
             .ok_or_else(|| fdo::Error::Failed("SelectSources called on an unknown session".into()))?;
         session.target = Some(target);
+        session.cursor_mode = options.cursor_mode;
 
         Ok((0, HashMap::new()))
     }
@@ -140,18 +154,19 @@ impl ScreenCastPortal {
         _parent_window: String,
         _options: HashMap<String, OwnedValue>,
     ) -> fdo::Result<(u32, StartResults)> {
-        let target = {
+        let (target, cursor_mode) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(&session_handle)
                 .ok_or_else(|| fdo::Error::Failed("Start called on an unknown session".into()))?;
-            session
+            let target = session
                 .target
                 .clone()
-                .ok_or_else(|| fdo::Error::Failed("Start called before SelectSources".into()))?
+                .ok_or_else(|| fdo::Error::Failed("Start called before SelectSources".into()))?;
+            (target, session.cursor_mode)
         };
 
-        let cast = mutter::start_cast(&self.connection, &target, CURSOR_MODE_EMBEDDED)
+        let cast = mutter::start_cast(&self.connection, &target, mutter_cursor_mode(cursor_mode))
             .await
             .map_err(|err| {
                 error!("failed to start niri screencast: {err:#}");
@@ -189,11 +204,11 @@ impl ScreenCastPortal {
 
     #[zbus(property, name = "AvailableCursorModes")]
     fn available_cursor_modes(&self) -> u32 {
-        // Hidden | Embedded | Metadata
-        1 | 2 | 4
+        CURSOR_MODE_HIDDEN | CURSOR_MODE_EMBEDDED | CURSOR_MODE_METADATA
     }
 
-    #[zbus(property)]
+    // The spec uses lowercase here; zbus would export `Version`, which the frontend reads as 0.
+    #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         4
     }
